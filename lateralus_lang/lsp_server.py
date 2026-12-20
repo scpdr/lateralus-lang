@@ -16,6 +16,7 @@ import logging
 import re
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 
 # --- Compiler integration (real diagnostics) --------------------------
@@ -201,6 +202,177 @@ LATERALUS_TYPES = [
     "int", "float", "str", "bool", "list", "map", "any", "none", "void",
     "Result", "Option", "Iterator", "Comparable", "Hashable",
 ]
+
+
+# --- Stdlib symbol index (hover support) ---------------------------------
+
+# Top-level function declaration in a .ltl source file.  Signatures may span
+# several lines, parameters may contain nested parentheses (e.g. closures),
+# and the body opens with '{'.  Only column-0 declarations are matched so
+# nested/local functions are skipped.
+_FN_DECL_RE = re.compile(
+    r"^(?P<pub>pub\s+)?(?P<async>async\s+)?fn\s+(?P<name>[A-Za-z_]\w*)"
+    r"\((?P<params>(?:[^()]|\([^()]*\))*)\)"
+    r"(?P<ret>\s*->\s*[^\s{]+)?\s*\{",
+    re.M,
+)
+
+# Doc-comment line directly above a declaration ("/// ..." is the Lateralus
+# doc-comment convention; a plain "// ..." comment is also kept as a fallback).
+_DOC_LINE_RE = re.compile(r"^(?P<indent>\s*)(?P<marks>/{2,3}!?|//!)\s?(?P<text>.*)$")
+
+
+@dataclass(frozen=True)
+class StdlibFn:
+    """A public function discovered in a stdlib module."""
+    name: str
+    signature: str          # e.g. "fn encode(data: str) -> str"
+    module: str             # module name, e.g. "stdlib.base64"
+    doc: str                # first doc-comment line, may be empty
+
+
+def _stdlib_search_dirs() -> list[Path]:
+    """Candidate locations of the stdlib directory.
+
+    Mirrors how the rest of the toolchain locates it: a ``stdlib`` directory
+    next to the package (source checkout) or installed as
+    ``share/lateralus/stdlib`` (pip data-files layout).
+    """
+    pkg_root = Path(__file__).resolve().parent
+    candidates = [
+        pkg_root.parent / "stdlib",          # repo checkout: lateralus_lang/../stdlib
+        pkg_root / "stdlib",                 # stdlib shipped inside the package
+        pkg_root.parent / "share" / "lateralus" / "stdlib",
+    ]
+    try:  # installed via sys.prefix data files
+        candidates.append(
+            Path(sys.prefix) / "share" / "lateralus" / "stdlib"
+        )
+    except Exception:  # pragma: no cover – sys.prefix always present
+        pass
+    return candidates
+
+
+def _module_name_for(path: Path) -> str:
+    """Map a stdlib file path to its module name (``base64.ltl`` → ``stdlib.base64``)."""
+    return f"stdlib.{path.stem}"
+
+
+def _extract_doc(lines: list[str], decl_line: int) -> str:
+    """Return the first ``///`` doc-comment line above the declaration.
+
+    Only ``///`` (or ``//!``) doc comments count — plain ``//`` banner
+    comments are skipped.  Within the contiguous doc block directly above
+    the declaration, the FIRST doc line is returned: the summary line of a
+    ``/// ...`` doc block, per the Lateralus doc-comment convention.
+    """
+    # Walk backwards over the contiguous comment block ending just above the
+    # declaration, collecting doc-comment lines bottom-up.
+    doc_lines: list[str] = []
+    i = decl_line - 1
+    while i >= 0:
+        m = _DOC_LINE_RE.match(lines[i])
+        if not m:
+            break
+        # Keep only doc-comment markers (/// //! ///! etc.), skip plain //.
+        marks = m.group("marks")
+        if len(marks) >= 3 or marks == "//!":
+            text = m.group("text").strip()
+            doc_lines.append(text)
+        i -= 1
+
+    # doc_lines is bottom-up; the first doc line is the last collected one.
+    for text in doc_lines:
+        if text:
+            return text
+    return ""
+
+
+def _parse_stdlib_source(text: str, module: str) -> list[StdlibFn]:
+    """Parse public function signatures out of one stdlib source file."""
+    fns: list[StdlibFn] = []
+    lines = text.split("\n")
+    for m in _FN_DECL_RE.finditer(text):
+        name = m.group("name")
+        # Normalize the signature onto a single line.
+        params = " ".join(m.group("params").split())
+        ret = " ".join(m.group("ret").split()) if m.group("ret") else ""
+        signature = f"fn {name}({params})"
+        if ret:
+            signature = f"{signature} {ret}"
+
+        # Locate the declaration line to find its doc comment.
+        decl_line = text.count("\n", 0, m.start())
+        doc = _extract_doc(lines, decl_line)
+
+        fns.append(StdlibFn(name=name, signature=signature, module=module, doc=doc))
+    return fns
+
+
+class StdlibIndex:
+    """Lazily built index of stdlib functions, parsed from stdlib/*.ltl."""
+
+    def __init__(self) -> None:
+        self._by_name: dict[str, list[StdlibFn]] = {}
+        self._loaded = False
+
+    def _load(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        for directory in _stdlib_search_dirs():
+            if not directory.is_dir():
+                continue
+            try:
+                paths = sorted(directory.glob("*.ltl"))
+            except OSError:  # pragma: no cover – unreadable directory
+                continue
+            for path in paths:
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):  # pragma: no cover
+                    continue
+                module = _module_name_for(path)
+                for fn in _parse_stdlib_source(text, module):
+                    self._by_name.setdefault(fn.name, []).append(fn)
+            break  # first existing directory wins
+
+    def lookup(self, name: str) -> list[StdlibFn]:
+        self._load()
+        return list(self._by_name.get(name, ()))
+
+    def __len__(self) -> int:
+        self._load()
+        return len(self._by_name)
+
+
+# Module-level index, shared by all LSP sessions in this process.
+_STDLIB_INDEX = StdlibIndex()
+
+
+def get_stdlib_hover(word: str) -> Optional[dict]:
+    """Build a hover payload for a stdlib function, or None if not found."""
+    matches = _STDLIB_INDEX.lookup(word)
+    if not matches:
+        return None
+
+    # Prefer the first definition; list alternates when the name is ambiguous.
+    primary = matches[0]
+    parts = [f"```lateralus\n{primary.signature}\n```"]
+    if primary.doc:
+        parts.append(primary.doc)
+    parts.append(f"*Module:* `{primary.module}`")
+    if len(matches) > 1:
+        others = ", ".join(f"`{fn.module}`" for fn in matches[1:4])
+        parts.append(f"*Also defined in:* {others}")
+
+    return {"contents": {"kind": "markdown", "value": "\n\n".join(parts)}}
+
+
+def get_stdlib_signature(word: str) -> Optional[str]:
+    """Return the signature of a stdlib function (used by signature help)."""
+    matches = _STDLIB_INDEX.lookup(word)
+    return matches[0].signature if matches else None
 
 # Snippet completions
 LATERALUS_SNIPPETS = {
@@ -413,6 +585,11 @@ def get_hover(doc: TextDocument, line: int, character: int) -> Optional[dict]:
                 "value": f"```lateralus\n{info['detail']}\n```\n\n{info['doc']}",
             },
         }
+
+    # Check stdlib functions (parsed from stdlib/*.ltl at startup)
+    std_hover = get_stdlib_hover(word)
+    if std_hover is not None:
+        return std_hover
 
     # Check keywords
     keyword_docs = {
@@ -681,6 +858,21 @@ def get_signature_help(doc: TextDocument, line: int, character: int) -> Optional
             "signatures": [{
                 "label": info["detail"],
                 "documentation": info["doc"],
+                "activeParameter": comma_count,
+            }],
+            "activeSignature": 0,
+            "activeParameter": comma_count,
+        }
+
+    # Look up stdlib functions
+    std_sig = get_stdlib_signature(fn_name)
+    if std_sig is not None:
+        matches = _STDLIB_INDEX.lookup(fn_name)
+        doc_text = matches[0].doc if matches else ""
+        return {
+            "signatures": [{
+                "label": std_sig,
+                "documentation": doc_text,
                 "activeParameter": comma_count,
             }],
             "activeSignature": 0,

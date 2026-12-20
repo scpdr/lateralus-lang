@@ -5,6 +5,7 @@ from lateralus_lang.lsp_server import (
     DocumentManager,
     LateralusLSP,
     TextDocument,
+    StdlibIndex,
     collect_diagnostics,
     get_completions,
     get_definition,
@@ -12,6 +13,8 @@ from lateralus_lang.lsp_server import (
     get_hover,
     get_references,
     get_signature_help,
+    get_stdlib_hover,
+    get_stdlib_signature,
 )
 
 
@@ -128,6 +131,103 @@ class TestHover:
         doc = TextDocument("file:///test.ltl", "lateralus", 1, "xyz123")
         hover = get_hover(doc, 0, 3)
         assert hover is None
+
+    def test_stdlib_hover_encode(self):
+        """Hovering a stdlib function shows its signature and module."""
+        doc = TextDocument("file:///test.ltl", "lateralus", 1, "base64.encode(data)")
+        hover = get_hover(doc, 0, 8)
+        assert hover is not None
+        value = hover["contents"]["value"]
+        assert "fn encode(" in value
+        assert "stdlib.base64" in value
+
+    def test_stdlib_hover_doc_line(self):
+        """Stdlib hover includes the first doc-comment line when present."""
+        hover = get_stdlib_hover("encode")
+        assert hover is not None
+        value = hover["contents"]["value"]
+        # base64.encode is documented as "Encode a string to base64."
+        assert "Encode a string to base64" in value
+
+    def test_stdlib_hover_unknown(self):
+        assert get_stdlib_hover("definitely_not_a_stdlib_fn_xyz") is None
+
+    def test_stdlib_hover_builtins_take_priority(self):
+        """Builtins (e.g. len) win over any same-named stdlib function."""
+        doc = TextDocument("file:///test.ltl", "lateralus", 1, "len(xs)")
+        hover = get_hover(doc, 0, 1)
+        assert hover is not None
+        assert "len(collection" in hover["contents"]["value"]
+
+
+class TestStdlibIndex:
+    """The stdlib index is parsed from stdlib/*.ltl at first use."""
+
+    def test_index_is_not_empty(self):
+        index = StdlibIndex()
+        assert len(index) > 1000
+
+    def test_index_finds_known_functions(self):
+        index = StdlibIndex()
+        modules = {fn.module for fn in index.lookup("encode")}
+        assert "stdlib.base64" in modules
+
+    def test_signature_format(self):
+        sig = get_stdlib_signature("sqrt")
+        assert sig is not None
+        assert sig.startswith("fn sqrt(")
+        assert "\n" not in sig
+
+    def test_signature_help_stdlib(self):
+        """Signature help resolves stdlib functions too."""
+        doc = TextDocument(
+            "file:///test.ltl", "lateralus", 1, "let x = sqrt(9, "
+        )
+        result = get_signature_help(doc, 0, len("let x = sqrt(9, "))
+        assert result is not None
+        labels = [s["label"] for s in result["signatures"]]
+        assert any(l.startswith("fn sqrt(") for l in labels)
+
+    def test_multiline_signature_normalized(self):
+        """Signatures spanning several lines are joined onto one line."""
+        # amqp.method_frame is declared across two lines in stdlib/amqp.ltl
+        sig = get_stdlib_signature("method_frame")
+        assert sig is not None
+        assert "\n" not in sig
+        assert sig.startswith("fn method_frame(")
+
+    def test_index_missing_dir_is_safe(self, tmp_path, monkeypatch):
+        """An index pointed at a nonexistent directory stays empty."""
+        monkeypatch.setattr(
+            "lateralus_lang.lsp_server._stdlib_search_dirs",
+            lambda: [tmp_path / "nope"],
+        )
+        index = StdlibIndex()
+        assert len(index) == 0
+        assert index.lookup("encode") == []
+
+    def test_parse_synthetic_source(self):
+        """Parsing is driven by source text, not only by files on disk."""
+        from lateralus_lang.lsp_server import _parse_stdlib_source
+
+        src = (
+            "// header\n"
+            "/// Adds two numbers.\n"
+            "pub fn add(a: int, b: int) -> int {\n"
+            "    return a + b\n"
+            "}\n"
+            "/// Splits across\n"
+            "pub fn split_two(x: list) -> list {\n"
+            "    return x\n"
+            "}\n"
+        )
+        fns = _parse_stdlib_source(src, "stdlib.synthetic")
+        assert [f.name for f in fns] == ["add", "split_two"]
+        assert fns[0].signature == "fn add(a: int, b: int) -> int"
+        assert fns[0].doc == "Adds two numbers."
+        assert fns[0].module == "stdlib.synthetic"
+        # The comment line immediately above the declaration is used.
+        assert fns[1].doc == "Splits across"
 
 
 class TestLSPServer:
