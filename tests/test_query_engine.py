@@ -387,3 +387,64 @@ class TestEdgeCases:
                   .where(lambda n: n > 3)
                   .execute())
         assert result == [4, 5]
+
+
+# ---------------------------------------------------------------------------
+# Predicate call-count (issue #2303: list(query) ran WHERE twice per row)
+# ---------------------------------------------------------------------------
+
+class TestPredicateCallCount:
+    """``list(query)`` and ``len(query)`` must not re-run the predicates.
+
+    CPython asks an object for a length hint when building a list from it,
+    which used to trigger ``Query.__len__`` -> ``count()`` -> a second
+    ``execute()``, doubling every WHERE/HAVING callback call.  The result is
+    now memoised on the configuration fingerprint so each row is visited once.
+    """
+
+    @staticmethod
+    def _recording_query(rows):
+        calls = []
+
+        def keep(row):
+            calls.append(row["id"])
+            return True
+
+        return Query().from_(rows).where(keep), calls
+
+    def test_list_visits_each_row_once(self):
+        rows = [{"id": 1}, {"id": 2}]
+        query, calls = self._recording_query(rows)
+        assert list(query) == rows
+        assert calls == [1, 2]
+
+    def test_len_does_not_rerun_predicates(self):
+        rows = [{"id": 1}, {"id": 2}]
+        query, calls = self._recording_query(rows)
+        query.execute()
+        assert len(query) == 2
+        assert calls == [1, 2]
+
+    def test_count_after_execute_is_cached(self):
+        rows = [{"id": 1}, {"id": 2}, {"id": 3}]
+        query, calls = self._recording_query(rows)
+        assert query.count() == 3
+        assert query.count() == 3
+        assert calls == [1, 2, 3]
+
+    def test_cache_invalidated_after_builder_change(self):
+        rows = [{"id": 1}, {"id": 2}, {"id": 3}]
+        query, calls = self._recording_query(rows)
+        assert query.execute() == rows
+        narrowed = query.where(lambda r: r["id"] < 3)
+        assert narrowed.execute() == [{"id": 1}, {"id": 2}]
+        # the narrowed query re-ran the original predicate plus the new one
+        assert calls == [1, 2, 3, 1, 2, 3]
+
+    def test_execute_is_idempotent(self):
+        rows = [{"id": 1}, {"id": 2}]
+        query, calls = self._recording_query(rows)
+        first = query.execute()
+        second = query.execute()
+        assert first == second == rows
+        assert calls == [1, 2]
