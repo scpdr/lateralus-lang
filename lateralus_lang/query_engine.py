@@ -116,6 +116,12 @@ class Query:
         self._offset_val: int = 0
         self._distinct: bool = False
         self._transforms: list[Callable[[Collection], Collection]] = []
+        # Memoization of the last execute() result, keyed by a configuration
+        # fingerprint.  Used by count()/__len__ so that ``len(query)`` (which
+        # CPython probes when building a list from an iterable) reuses the
+        # already-materialised rows instead of re-running the whole query.
+        self._result_cache_key: Optional[tuple] = None
+        self._result_cache: Optional[Collection] = None
 
     # -- Source --------------------------------------------------------------
 
@@ -241,8 +247,39 @@ class Query:
 
     # -- Execution -----------------------------------------------------------
 
+    def _config_fingerprint(self) -> tuple:
+        """Return a hashable snapshot of everything that affects execution.
+
+        ``execute()`` caches its result under this fingerprint so that
+        ``count()``/``__len__`` can reuse it without re-running the query.
+        Any builder method that mutates state changes the fingerprint, which
+        invalidates the cache automatically.
+        """
+        return (
+            id(self._source), len(self._source),
+            tuple(id(c) for c in self._columns),
+            tuple(id(p) for p in self._predicates),
+            tuple(id(j) for j in self._joins),
+            tuple(self._group_by_keys),
+            tuple(sorted(self._aggregations.items())),
+            tuple(id(p) for p in self._having),
+            tuple((id(k), d) for k, d in self._order_keys),
+            self._limit_val, self._offset_val, self._distinct,
+            tuple(id(t) for t in self._transforms),
+        )
+
     def execute(self) -> Collection:
         """Run the query and return results."""
+        key = self._config_fingerprint()
+        if self._result_cache is not None and self._result_cache_key == key:
+            return self._result_cache
+        rows: Collection = self._run()
+        self._result_cache_key = key
+        self._result_cache = rows
+        return rows
+
+    def _run(self) -> Collection:
+        """Internal: materialise the query without touching the cache."""
         rows: Collection = list(self._source)
 
         # Apply joins
@@ -331,6 +368,10 @@ class Query:
         return results[0]
 
     def count(self) -> int:
+        # execute() is memoised on the configuration fingerprint, so a second
+        # call with an unchanged query reuses the materialised rows instead of
+        # re-running every WHERE/HAVING predicate.  This is what makes
+        # ``list(query)`` visit each row exactly once (see issue #2303).
         return len(self.execute())
 
     def pluck(self, field: str) -> list[Any]:
