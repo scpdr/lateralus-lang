@@ -132,6 +132,38 @@ class TestOrdering:
         first = result[0]
         assert first["age"] == max(u["age"] for u in USERS)
 
+    def test_order_by_survives_callable_projection(self):
+        # issue #2057: a callable projection replaces each row, dropping the
+        # source column the ORDER BY key refers to.  The sort must still see it.
+        rows = [{"id": "A", "score": 2}, {"id": "B", "score": 9}]
+        result = (Query().from_(rows)
+                  .order_by_desc("score")
+                  .select(lambda r: {"id": r["id"]})
+                  .limit(1)
+                  .execute())
+        assert result == [{"id": "B"}]
+
+    def test_order_by_desc_survives_callable_projection(self):
+        rows = [{"id": "A", "score": 2}, {"id": "B", "score": 9}]
+        result = (Query().from_(rows)
+                  .order_by_desc("score")
+                  .select(lambda r: {"id": r["id"], "score": r["score"]})
+                  .execute())
+        assert [r["id"] for r in result] == ["B", "A"]
+
+    def test_order_by_with_callable_projection_matches_string_projection(self):
+        # both projections must produce the same ordering
+        rows = [{"id": "A", "score": 2}, {"id": "B", "score": 9}, {"id": "C", "score": 5}]
+        via_callable = (Query().from_(rows)
+                        .order_by_desc("score")
+                        .select(lambda r: {"id": r["id"]})
+                        .execute())
+        via_string = (Query().from_(rows)
+                      .order_by_desc("score")
+                      .select("id")
+                      .execute())
+        assert via_callable == via_string
+
 
 # ---------------------------------------------------------------------------
 # Aggregation
@@ -301,6 +333,23 @@ class TestLQLParser:
         result = lql("SELECT * FROM nonexistent", context)
         assert result == []
 
+    def test_lql_where_survives_newline(self):
+        # issue #2064: an AND that wraps onto the next line must still filter
+        context = {"items": [{"id": 1, "price": 9}, {"id": 2, "price": 12}]}
+        result = lql("SELECT id FROM items WHERE price >= 10\nAND id == 2", context)
+        assert result == [{"id": 2}]
+
+    def test_lql_or_survives_newline(self):
+        context = {"items": [{"id": 1, "price": 9}, {"id": 2, "price": 12}]}
+        result = lql("SELECT id FROM items WHERE price <= 9\nOR id == 2", context)
+        assert {r["id"] for r in result} == {1, 2}
+
+    def test_lql_where_newline_single_line_unchanged(self):
+        # regression guard: the single-line form must keep working
+        context = {"items": [{"id": 1, "price": 9}, {"id": 2, "price": 12}]}
+        result = lql("SELECT id FROM items WHERE price >= 10 AND id == 2", context)
+        assert result == [{"id": 2}]
+
 
 # ---------------------------------------------------------------------------
 # Aggregation functions
@@ -387,3 +436,64 @@ class TestEdgeCases:
                   .where(lambda n: n > 3)
                   .execute())
         assert result == [4, 5]
+
+
+# ---------------------------------------------------------------------------
+# Predicate call-count (issue #2303: list(query) ran WHERE twice per row)
+# ---------------------------------------------------------------------------
+
+class TestPredicateCallCount:
+    """``list(query)`` and ``len(query)`` must not re-run the predicates.
+
+    CPython asks an object for a length hint when building a list from it,
+    which used to trigger ``Query.__len__`` -> ``count()`` -> a second
+    ``execute()``, doubling every WHERE/HAVING callback call.  The result is
+    now memoised on the configuration fingerprint so each row is visited once.
+    """
+
+    @staticmethod
+    def _recording_query(rows):
+        calls = []
+
+        def keep(row):
+            calls.append(row["id"])
+            return True
+
+        return Query().from_(rows).where(keep), calls
+
+    def test_list_visits_each_row_once(self):
+        rows = [{"id": 1}, {"id": 2}]
+        query, calls = self._recording_query(rows)
+        assert list(query) == rows
+        assert calls == [1, 2]
+
+    def test_len_does_not_rerun_predicates(self):
+        rows = [{"id": 1}, {"id": 2}]
+        query, calls = self._recording_query(rows)
+        query.execute()
+        assert len(query) == 2
+        assert calls == [1, 2]
+
+    def test_count_after_execute_is_cached(self):
+        rows = [{"id": 1}, {"id": 2}, {"id": 3}]
+        query, calls = self._recording_query(rows)
+        assert query.count() == 3
+        assert query.count() == 3
+        assert calls == [1, 2, 3]
+
+    def test_cache_invalidated_after_builder_change(self):
+        rows = [{"id": 1}, {"id": 2}, {"id": 3}]
+        query, calls = self._recording_query(rows)
+        assert query.execute() == rows
+        narrowed = query.where(lambda r: r["id"] < 3)
+        assert narrowed.execute() == [{"id": 1}, {"id": 2}]
+        # the narrowed query re-ran the original predicate plus the new one
+        assert calls == [1, 2, 3, 1, 2, 3]
+
+    def test_execute_is_idempotent(self):
+        rows = [{"id": 1}, {"id": 2}]
+        query, calls = self._recording_query(rows)
+        first = query.execute()
+        second = query.execute()
+        assert first == second == rows
+        assert calls == [1, 2]
